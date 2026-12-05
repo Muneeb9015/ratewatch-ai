@@ -1,0 +1,653 @@
+# RateWatch AI - Proactive Currency Rate Agent with AI Analyst (Telegram Bot)
+# Team: Muhammad Muneeb Ur Rehman (INFT-231102050) & Muhammad Naseer (INFT-231102014)
+# Course: Virtual Systems & Services-Lab (INFT-4223)
+# Architecture: Telegram polling frontend + Python service + Gemini LLM backend,
+#               packaged as a multi-stage Docker image, deployed on AWS EC2.
+
+import json
+import os
+import re
+import threading
+import time
+import xml.etree.ElementTree as ET
+
+import requests
+import telebot
+
+
+def load_env():
+    if os.path.exists(".env"):
+        with open(".env") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#") and "=" in line:
+                    key, value = line.split("=", 1)
+                    os.environ.setdefault(key.strip(), value.strip())
+
+
+load_env()
+TOKEN = os.environ.get("BOT_TOKEN", "")
+if not TOKEN:
+    raise SystemExit("BOT_TOKEN missing. Put it in a .env file:  BOT_TOKEN=<your token>")
+
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_URL = (
+    "https://generativelanguage.googleapis.com/v1beta/models/"
+    "gemini-flash-lite-latest:generateContent"
+)
+
+bot = telebot.TeleBot(TOKEN)
+
+API_URL = "https://open.er-api.com/v6/latest/USD"
+METALS_URL = "https://api.gold-api.com/price/"
+PETROL_URL = "https://www.investify.pk/petrol-price-in-pakistan"
+TARGETS_FILE = "targets.json"
+PORTFOLIO_FILE = "portfolio.json"
+USERS_FILE = "users.json"
+NEWS_SEEN_FILE = "news_seen.json"
+CHECK_SECONDS = 60
+NEWS_CHECK_SECONDS = 1800
+NEWS_QUERIES = [
+    "USD to PKR exchange rate",
+    "petrol price Pakistan",
+    "gold price Pakistan",
+]
+CURRENCIES = ("USD", "SAR", "AED", "KWD")
+CURRENCY_NAMES = {
+    "USD": "USD (Dollar)",
+    "SAR": "SAR (Riyal)",
+    "AED": "AED (Dirham)",
+    "KWD": "KWD (Dinar)",
+}
+TOLA_GRAMS = 11.6638
+TROY_OUNCE_GRAMS = 31.1035
+
+
+def load_json(path, default):
+    if os.path.exists(path):
+        with open(path) as f:
+            return json.load(f)
+    return default
+
+
+def save_json(path, data):
+    with open(path, "w") as f:
+        json.dump(data, f, indent=2)
+
+
+def load_targets():
+    return load_json(TARGETS_FILE, {})
+
+
+def save_targets(data):
+    save_json(TARGETS_FILE, data)
+
+
+targets = load_targets()
+
+
+def load_portfolio():
+    return load_json(PORTFOLIO_FILE, {})
+
+
+def save_portfolio(data):
+    save_json(PORTFOLIO_FILE, data)
+
+
+portfolio = load_portfolio()
+
+users = set(load_json(USERS_FILE, []))
+
+
+def remember_user(message):
+    chat_id = str(message.chat.id)
+    if chat_id not in users:
+        users.add(chat_id)
+        save_json(USERS_FILE, list(users))
+
+
+def get_rates():
+    response = requests.get(API_URL, timeout=15)
+    data = response.json()
+    rates = data["rates"]
+    pkr_per_usd = rates["PKR"]
+    return {
+        "USD": pkr_per_usd,
+        "SAR": pkr_per_usd / rates["SAR"],
+        "AED": pkr_per_usd / rates["AED"],
+        "KWD": pkr_per_usd / rates["KWD"],
+    }
+
+
+def format_rates(rates):
+    lines = ["Live rates (against PKR):"]
+    for currency, value in rates.items():
+        lines.append(f"1 {CURRENCY_NAMES[currency]} = {value:.2f} PKR")
+    return "\n".join(lines)
+
+
+def get_metal_prices():
+    """Gold and silver in PKR per tola, converted from the international
+    spot price (USD per troy ounce) at the live USD/PKR rate."""
+    usd_pkr = get_rates()["USD"]
+    prices = {}
+    for symbol, name in (("XAU", "GOLD"), ("XAG", "SILVER")):
+        response = requests.get(METALS_URL + symbol, timeout=15)
+        usd_per_ounce = response.json()["price"]
+        prices[name] = usd_per_ounce * usd_pkr * TOLA_GRAMS / TROY_OUNCE_GRAMS
+    return prices
+
+
+def get_petrol_prices():
+    """Latest OGRA-notified fuel prices (PKR per litre), read from a public
+    price page that tracks the official notifications."""
+    response = requests.get(
+        PETROL_URL, headers={"User-Agent": "Mozilla/5.0"}, timeout=20
+    )
+    text = response.text
+    prices = {}
+    petrol = re.search(r"Petrol[^<]{0,80}?Rs\.?\s*([\d,]+\.\d{2})", text)
+    if petrol:
+        prices["PETROL"] = float(petrol.group(1).replace(",", ""))
+    diesel = re.search(r"High [Ss]peed [Dd]iesel[^0-9]{0,120}?([\d,]+\.\d{2})", text)
+    if diesel:
+        prices["DIESEL"] = float(diesel.group(1).replace(",", ""))
+    return prices
+
+
+def ask_gemini(question):
+    """Send the user's question to the Gemini LLM with live rates as context."""
+    if not GEMINI_API_KEY:
+        return None
+    try:
+        rates = get_rates()
+        rates_text = ", ".join(
+            f"1 {currency} = {value:.2f} PKR" for currency, value in rates.items()
+        )
+    except Exception:
+        rates_text = "live rates are unavailable right now"
+    prompt = (
+        "You are RateWatch AI, a helpful currency-rate analyst for users in Pakistan. "
+        f"Live exchange rates right now: {rates_text}. "
+        "Answer the user's question briefly (maximum 120 words) in simple English, "
+        "using only the live rates given above when a rate is needed - never invent a rate. "
+        "You only answer questions about currency exchange rates and related money topics; "
+        "for anything else, politely say you are a currency rate agent and can only help with rates.\n\n"
+        f"User question: {question}"
+    )
+    try:
+        response = requests.post(
+            GEMINI_URL,
+            params={"key": GEMINI_API_KEY},
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=30,
+        )
+        data = response.json()
+        return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception:
+        return None
+
+
+def ai_answer(message, question):
+    bot.send_chat_action(message.chat.id, "typing")
+    answer = ask_gemini(question)
+    if answer is None:
+        bot.reply_to(
+            message,
+            "The AI analyst is not available right now. Try /rates for live rates.",
+        )
+    else:
+        bot.reply_to(message, answer[:4000])
+
+
+def fetch_news():
+    """Latest rate-related headlines from Google News RSS (free, no key needed)."""
+    items = []
+    for query in NEWS_QUERIES:
+        try:
+            response = requests.get(
+                "https://news.google.com/rss/search",
+                params={"q": query, "hl": "en-PK", "gl": "PK", "ceid": "PK:en"},
+                headers={"User-Agent": "Mozilla/5.0"},
+                timeout=20,
+            )
+            root = ET.fromstring(response.content)
+            for item in root.findall("./channel/item")[:5]:
+                title = item.findtext("title", "")
+                link = item.findtext("link", "")
+                if title and link:
+                    items.append({"title": title, "link": link})
+        except Exception:
+            continue
+    unique = []
+    seen_links = set()
+    for item in items:
+        if item["link"] not in seen_links:
+            seen_links.add(item["link"])
+            unique.append(item)
+    return unique
+
+
+@bot.message_handler(commands=["start"])
+def cmd_start(message):
+    remember_user(message)
+    bot.reply_to(
+        message,
+        "Welcome to RateWatch AI!\n\n"
+        "I watch currency rates for you and alert you myself when your "
+        "target is hit - you do not need to keep asking.\n"
+        "I also send you important rate news myself when it breaks.\n"
+        "You can ask me questions in plain words, for example: "
+        "Should I buy dollars now?\n\n"
+        "Commands:\n"
+        "/rates - live Dollar, Riyal, Dirham and Dinar rates\n"
+        "/rate USD - rate of one currency\n"
+        "/gold - gold price per tola\n"
+        "/silver - silver price per tola\n"
+        "/petrol - petrol and diesel prices per litre\n"
+        "/target USD 285 - set an alert target\n"
+        "/mytargets - see your targets\n"
+        "/cleartarget USD - remove a target\n"
+        "/buy USD 100 280 - record a purchase (amount, price per unit)\n"
+        "/sell USD 50 - sell at the live rate\n"
+        "/portfolio - your holdings with profit/loss\n"
+        "/news - latest rate news\n"
+        "/ask <question> - ask the AI analyst",
+    )
+
+
+@bot.message_handler(commands=["rates"])
+def cmd_rates(message):
+    remember_user(message)
+    try:
+        bot.reply_to(message, format_rates(get_rates()))
+    except Exception:
+        bot.reply_to(message, "Rates could not be fetched right now. Please try again.")
+
+
+@bot.message_handler(commands=["rate"])
+def cmd_rate(message):
+    parts = message.text.split()
+    if len(parts) < 2:
+        bot.reply_to(message, "Usage: /rate USD")
+        return
+    currency = parts[1].upper()
+    try:
+        rates = get_rates()
+    except Exception:
+        bot.reply_to(message, "Rates could not be fetched right now. Please try again.")
+        return
+    if currency in rates:
+        bot.reply_to(
+            message, f"1 {CURRENCY_NAMES[currency]} = {rates[currency]:.2f} PKR"
+        )
+    else:
+        bot.reply_to(message, "Supported currencies: USD, SAR, AED, KWD")
+
+
+@bot.message_handler(commands=["gold"])
+def cmd_gold(message):
+    remember_user(message)
+    try:
+        prices = get_metal_prices()
+        bot.reply_to(
+            message,
+            f"Gold: {prices['GOLD']:,.0f} PKR per tola\n"
+            "(international spot rate converted at the live dollar rate)",
+        )
+    except Exception:
+        bot.reply_to(message, "Gold price could not be fetched right now. Please try again.")
+
+
+@bot.message_handler(commands=["silver"])
+def cmd_silver(message):
+    remember_user(message)
+    try:
+        prices = get_metal_prices()
+        bot.reply_to(
+            message,
+            f"Silver: {prices['SILVER']:,.0f} PKR per tola\n"
+            "(international spot rate converted at the live dollar rate)",
+        )
+    except Exception:
+        bot.reply_to(message, "Silver price could not be fetched right now. Please try again.")
+
+
+@bot.message_handler(commands=["metals"])
+def cmd_metals(message):
+    remember_user(message)
+    try:
+        prices = get_metal_prices()
+        bot.reply_to(
+            message,
+            f"Gold: {prices['GOLD']:,.0f} PKR per tola\n"
+            f"Silver: {prices['SILVER']:,.0f} PKR per tola\n"
+            "(international spot rates converted at the live dollar rate)",
+        )
+    except Exception:
+        bot.reply_to(message, "Metal prices could not be fetched right now. Please try again.")
+
+
+@bot.message_handler(commands=["petrol"])
+def cmd_petrol(message):
+    remember_user(message)
+    try:
+        prices = get_petrol_prices()
+    except Exception:
+        prices = {}
+    if not prices:
+        bot.reply_to(message, "Fuel prices could not be fetched right now. Please try again.")
+        return
+    lines = ["Fuel prices (OGRA notified):"]
+    if "PETROL" in prices:
+        lines.append(f"Petrol: {prices['PETROL']:.2f} PKR per litre")
+    if "DIESEL" in prices:
+        lines.append(f"Diesel (HSD): {prices['DIESEL']:.2f} PKR per litre")
+    bot.reply_to(message, "\n".join(lines))
+
+
+@bot.message_handler(commands=["target"])
+def cmd_target(message):
+    remember_user(message)
+    parts = message.text.split()
+    if len(parts) < 3:
+        bot.reply_to(message, "Usage: /target USD 285")
+        return
+    currency = parts[1].upper()
+    if currency not in CURRENCIES:
+        bot.reply_to(message, "Supported currencies: USD, SAR, AED, KWD")
+        return
+    try:
+        value = float(parts[2])
+    except ValueError:
+        bot.reply_to(message, "Target must be a number. Example: /target USD 285")
+        return
+    chat_id = str(message.chat.id)
+    targets.setdefault(chat_id, {})[currency] = value
+    save_targets(targets)
+    bot.reply_to(
+        message,
+        f"Target set: 1 {currency} = {value:.2f} PKR.\n"
+        "I will check the rate every minute and send you an alert myself "
+        "when it reaches your target.",
+    )
+
+
+@bot.message_handler(commands=["mytargets"])
+def cmd_mytargets(message):
+    chat_id = str(message.chat.id)
+    mine = targets.get(chat_id, {})
+    if not mine:
+        bot.reply_to(message, "You have no targets set. Example: /target USD 285")
+        return
+    lines = ["Your targets:"]
+    for currency, value in mine.items():
+        lines.append(f"{currency} = {value:.2f} PKR")
+    bot.reply_to(message, "\n".join(lines))
+
+
+@bot.message_handler(commands=["cleartarget"])
+def cmd_cleartarget(message):
+    parts = message.text.split()
+    if len(parts) < 2:
+        bot.reply_to(message, "Usage: /cleartarget USD")
+        return
+    currency = parts[1].upper()
+    chat_id = str(message.chat.id)
+    if currency in targets.get(chat_id, {}):
+        del targets[chat_id][currency]
+        save_targets(targets)
+        bot.reply_to(message, f"Target for {currency} removed.")
+    else:
+        bot.reply_to(message, f"No target set for {currency}.")
+
+
+@bot.message_handler(commands=["buy"])
+def cmd_buy(message):
+    remember_user(message)
+    parts = message.text.split()
+    if len(parts) < 4:
+        bot.reply_to(
+            message,
+            "Usage: /buy USD 100 280\n(amount you bought, then the price per unit in PKR)",
+        )
+        return
+    currency = parts[1].upper()
+    if currency not in CURRENCIES:
+        bot.reply_to(message, "Supported currencies: USD, SAR, AED, KWD")
+        return
+    try:
+        amount = float(parts[2])
+        price = float(parts[3])
+    except ValueError:
+        bot.reply_to(message, "Amount and price must be numbers. Example: /buy USD 100 280")
+        return
+    if amount <= 0 or price <= 0:
+        bot.reply_to(message, "Amount and price must be positive.")
+        return
+    chat_id = str(message.chat.id)
+    portfolio.setdefault(chat_id, []).append(
+        {"currency": currency, "amount": amount, "buy_price": price}
+    )
+    save_portfolio(portfolio)
+    bot.reply_to(
+        message,
+        f"Purchase recorded: {amount:g} {currency} at {price:.2f} PKR each "
+        f"(total {amount * price:,.2f} PKR).\n"
+        "I will keep an eye on its profit and loss for you.",
+    )
+
+
+@bot.message_handler(commands=["sell"])
+def cmd_sell(message):
+    parts = message.text.split()
+    if len(parts) < 3:
+        bot.reply_to(message, "Usage: /sell USD 50")
+        return
+    currency = parts[1].upper()
+    if currency not in CURRENCIES:
+        bot.reply_to(message, "Supported currencies: USD, SAR, AED, KWD")
+        return
+    try:
+        amount = float(parts[2])
+    except ValueError:
+        bot.reply_to(message, "Amount must be a number. Example: /sell USD 50")
+        return
+    if amount <= 0:
+        bot.reply_to(message, "Amount must be positive.")
+        return
+    chat_id = str(message.chat.id)
+    lots = portfolio.get(chat_id, [])
+    held = sum(lot["amount"] for lot in lots if lot["currency"] == currency)
+    if held < amount:
+        bot.reply_to(message, f"You hold only {held:g} {currency}.")
+        return
+    try:
+        current = get_rates()[currency]
+    except Exception:
+        bot.reply_to(message, "The live rate could not be fetched. Please try again.")
+        return
+    remaining = amount
+    realized = 0.0
+    new_lots = []
+    for lot in lots:
+        if lot["currency"] != currency or remaining <= 0:
+            new_lots.append(lot)
+            continue
+        take = min(lot["amount"], remaining)
+        realized += (current - lot["buy_price"]) * take
+        remaining -= take
+        if lot["amount"] > take:
+            new_lots.append(
+                {
+                    "currency": currency,
+                    "amount": lot["amount"] - take,
+                    "buy_price": lot["buy_price"],
+                }
+            )
+    portfolio[chat_id] = new_lots
+    save_portfolio(portfolio)
+    bot.reply_to(
+        message,
+        f"Sold {amount:g} {currency} at the live rate {current:.2f} PKR.\n"
+        f"Realized profit/loss: {realized:+,.2f} PKR",
+    )
+
+
+@bot.message_handler(commands=["portfolio"])
+def cmd_portfolio(message):
+    remember_user(message)
+    chat_id = str(message.chat.id)
+    lots = portfolio.get(chat_id, [])
+    if not lots:
+        bot.reply_to(message, "Your portfolio is empty. Example: /buy USD 100 280")
+        return
+    try:
+        rates = get_rates()
+    except Exception:
+        bot.reply_to(message, "Live rates could not be fetched. Please try again.")
+        return
+    lines = ["Your portfolio:"]
+    total_cost = 0.0
+    total_value = 0.0
+    for currency in CURRENCIES:
+        mine = [lot for lot in lots if lot["currency"] == currency]
+        if not mine:
+            continue
+        amount = sum(lot["amount"] for lot in mine)
+        cost = sum(lot["amount"] * lot["buy_price"] for lot in mine)
+        value = amount * rates[currency]
+        total_cost += cost
+        total_value += value
+        pl = value - cost
+        pct = (pl / cost * 100) if cost else 0.0
+        lines.append(
+            f"{currency}: {amount:g} units, avg buy {cost / amount:.2f} PKR, "
+            f"now {rates[currency]:.2f} PKR\n"
+            f"  Value {value:,.2f} PKR | P/L {pl:+,.2f} PKR ({pct:+.1f}%)"
+        )
+    total_pl = total_value - total_cost
+    total_pct = (total_pl / total_cost * 100) if total_cost else 0.0
+    lines.append(f"Total P/L: {total_pl:+,.2f} PKR ({total_pct:+.1f}%)")
+    bot.reply_to(message, "\n".join(lines))
+
+
+@bot.message_handler(commands=["news"])
+def cmd_news(message):
+    remember_user(message)
+    items = fetch_news()
+    if not items:
+        bot.reply_to(message, "News could not be fetched right now. Please try again.")
+        return
+    lines = ["Latest rate news:"]
+    for item in items[:5]:
+        lines.append(f"\n{item['title']}\n{item['link']}")
+    bot.reply_to(message, "\n".join(lines)[:4000])
+
+
+@bot.message_handler(commands=["ask"])
+def cmd_ask(message):
+    remember_user(message)
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        bot.reply_to(message, "Usage: /ask Should I buy USD now?")
+        return
+    ai_answer(message, parts[1])
+
+
+@bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
+def handle_text(message):
+    remember_user(message)
+    ai_answer(message, message.text)
+
+
+def portfolio_pl_percent(chat_id, rates):
+    lots = portfolio.get(chat_id, [])
+    if not lots:
+        return None
+    cost = sum(lot["amount"] * lot["buy_price"] for lot in lots)
+    if cost <= 0:
+        return None
+    value = sum(lot["amount"] * rates[lot["currency"]] for lot in lots)
+    return (value - cost) / cost * 100
+
+
+def checker():
+    alerted = {}
+    while True:
+        try:
+            if targets or portfolio:
+                rates = get_rates()
+                for chat_id, mine in list(targets.items()):
+                    for currency, target_value in list(mine.items()):
+                        key = (chat_id, currency)
+                        current = rates[currency]
+                        if current >= target_value and not alerted.get(key):
+                            bot.send_message(
+                                int(chat_id),
+                                f"Rate Alert!\n"
+                                f"1 {currency} = {current:.2f} PKR\n"
+                                f"Your target of {target_value:.2f} PKR has been reached.",
+                            )
+                            alerted[key] = True
+                        elif current < target_value:
+                            alerted[key] = False
+                for chat_id in list(portfolio.keys()):
+                    pct = portfolio_pl_percent(chat_id, rates)
+                    if pct is None:
+                        continue
+                    key = ("pl", chat_id)
+                    if pct >= 5 and not alerted.get(key):
+                        bot.send_message(
+                            int(chat_id),
+                            f"Portfolio Alert!\n"
+                            f"Your holdings are in profit: {pct:+.1f}%.\n"
+                            "Send /portfolio for details.",
+                        )
+                        alerted[key] = True
+                    elif pct <= -5 and not alerted.get(key):
+                        bot.send_message(
+                            int(chat_id),
+                            f"Portfolio Alert!\n"
+                            f"Your holdings are in loss: {pct:+.1f}%.\n"
+                            "Send /portfolio for details.",
+                        )
+                        alerted[key] = True
+                    elif -5 < pct < 5:
+                        alerted[key] = False
+        except Exception:
+            pass
+        time.sleep(CHECK_SECONDS)
+
+
+def news_checker():
+    seen = set(load_json(NEWS_SEEN_FILE, []))
+    first_run = True
+    while True:
+        try:
+            items = fetch_news()
+            fresh = [item for item in items if item["link"] not in seen]
+            for item in items:
+                seen.add(item["link"])
+            save_json(NEWS_SEEN_FILE, list(seen)[-200:])
+            if not first_run:
+                for item in fresh[:3]:
+                    for chat_id in list(users):
+                        try:
+                            bot.send_message(
+                                int(chat_id),
+                                f"Rate News Update\n{item['title']}\n{item['link']}",
+                            )
+                        except Exception:
+                            pass
+            first_run = False
+        except Exception:
+            pass
+        time.sleep(NEWS_CHECK_SECONDS)
+
+
+if __name__ == "__main__":
+    threading.Thread(target=checker, daemon=True).start()
+    threading.Thread(target=news_checker, daemon=True).start()
+    print("RateWatch AI is running. Press Ctrl+C to stop.")
+    bot.infinity_polling()

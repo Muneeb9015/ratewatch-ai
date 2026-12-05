@@ -1,0 +1,6 @@
+.env
+targets.json
+__pycache__/
+portfolio.json
+users.json
+news_seen.json
