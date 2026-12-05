@@ -228,6 +228,79 @@ def fetch_news():
     return unique
 
 
+def news_key_point(title):
+    """One-line key point of a headline, written by Gemini using ONLY the
+    numbers that appear in the headline itself. Returns None when the
+    headline carries no figures or Gemini is unavailable."""
+    if not GEMINI_API_KEY:
+        return None
+    prompt = (
+        "Here is a money-news headline from Pakistan: "
+        f'"{title}"\n'
+        "In ONE short line (maximum 22 words), state the key point: how much "
+        "the price or rate increased or decreased, and the new total price or "
+        "rate, using ONLY the numbers written in the headline. Never guess, "
+        "calculate or invent any number. If the headline contains no numbers, "
+        "reply with exactly: NONE"
+    )
+    try:
+        response = requests.post(
+            GEMINI_URL,
+            params={"key": GEMINI_API_KEY},
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=30,
+        )
+        data = response.json()
+        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+    except Exception:
+        return None
+    if not text or text.upper().startswith("NONE"):
+        return None
+    return text.strip().strip('"')[:220]
+
+
+def news_live_line(title):
+    """Current figure for the headline's topic from our own live sources,
+    so the update always carries the latest total as well."""
+    text = title.lower()
+    try:
+        if "petrol" in text or "diesel" in text or "fuel" in text:
+            prices = get_petrol_prices()
+            parts = []
+            if "PETROL" in prices:
+                parts.append(f"Petrol Rs {prices['PETROL']:,.2f}/litre")
+            if "DIESEL" in prices:
+                parts.append(f"Diesel Rs {prices['DIESEL']:,.2f}/litre")
+            if parts:
+                return "Live now: " + ", ".join(parts)
+        if "gold" in text:
+            return f"Live now: Gold Rs {get_metal_prices()['GOLD']:,.0f} per tola"
+        if "silver" in text:
+            return f"Live now: Silver Rs {get_metal_prices()['SILVER']:,.0f} per tola"
+        if any(
+            word in text
+            for word in ("dollar", "usd", "rupee", "exchange", "forex", "currency")
+        ):
+            return f"Live now: 1 USD = {get_rates()['USD']:,.2f} PKR"
+    except Exception:
+        return None
+    return None
+
+
+def format_news_update(item):
+    """Proactive news message: headline, the key point (change and new
+    total), our live figure for the same topic, then the link."""
+    lines = ["Rate News Update", item["title"]]
+    key_point = news_key_point(item["title"])
+    if key_point:
+        lines.append(f"Key point: {key_point}")
+    live_line = news_live_line(item["title"])
+    if live_line:
+        lines.append(live_line)
+    lines.append(item["link"])
+    return "\n".join(lines)
+
+
 @bot.message_handler(commands=["start"])
 def cmd_start(message):
     remember_user(message)
@@ -632,12 +705,10 @@ def news_checker():
             save_json(NEWS_SEEN_FILE, list(seen)[-200:])
             if not first_run:
                 for item in fresh[:3]:
+                    text = format_news_update(item)
                     for chat_id in list(users):
                         try:
-                            bot.send_message(
-                                int(chat_id),
-                                f"Rate News Update\n{item['title']}\n{item['link']}",
-                            )
+                            bot.send_message(int(chat_id), text)
                         except Exception:
                             pass
             first_run = False
