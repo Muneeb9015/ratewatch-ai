@@ -10,6 +10,8 @@ FROM python:3.11-slim
 WORKDIR /app
 COPY --from=builder /opt/venv /opt/venv
 COPY bot.py .
+# DejaVu fonts for the portfolio card image
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-dejavu-core && rm -rf /var/lib/apt/lists/*
 ENV PATH="/opt/venv/bin:$PATH" PYTHONUNBUFFERED=1
 RUN useradd --create-home appuser && chown -R appuser:appuser /app
 USER appuser

@@ -4,6 +4,7 @@
 # Architecture: Telegram polling frontend + Python service + Gemini LLM backend,
 #               packaged as a multi-stage Docker image, deployed on AWS EC2.
 
+import io
 import json
 import os
 import re
@@ -775,6 +776,87 @@ def cmd_sell(message):
     )
 
 
+CARD_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+CARD_FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+
+def build_portfolio_card(display_name, rows, total_cost, total_value):
+    """Render the portfolio as a PNG card (an in-memory file): every
+    holding with its buy-vs-live bars and profit/loss, plus the totals -
+    the same figures the text reply shows. Pillow is imported lazily, so
+    a missing library or font can never stop the bot from starting; the
+    caller falls back to the text reply alone."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    def font(bold, size):
+        return ImageFont.truetype(CARD_FONT_BOLD if bold else CARD_FONT, size)
+
+    BG = (15, 27, 45)
+    WHITE = (240, 244, 248)
+    GRAY = (150, 163, 178)
+    FAINT = (95, 113, 133)
+    GREEN = (47, 180, 87)
+    RED = (224, 82, 82)
+    GOLD = (240, 185, 11)
+    BARBASE = (70, 88, 110)
+
+    W, PAD = 1040, 48
+    H = 148 + 44 + len(rows) * 168 + 158 + 56
+    img = Image.new("RGB", (W, H), BG)
+    d = ImageDraw.Draw(img)
+
+    d.text((PAD, 36), "RateWatch AI — My Portfolio", font=font(True, 36), fill=WHITE)
+    stamp = pkt_now().strftime("%d %b %Y, %I:%M %p (PKT)")
+    d.text((PAD, 88), f"{display_name}  •  {stamp}", font=font(False, 23), fill=GRAY)
+    d.line([(PAD, 132), (W - PAD, 132)], fill=GOLD, width=3)
+
+    y = 148
+    d.text((PAD, y), "HOLDING", font=font(True, 20), fill=FAINT)
+    d.text((W - PAD, y), "PROFIT / LOSS", font=font(True, 20), fill=FAINT, anchor="ra")
+    y += 44
+
+    bar_w = 560
+    for row in rows:
+        pl = row["value"] - row["cost"]
+        col = GREEN if pl >= 0 else RED
+        if float(row["amount"]).is_integer():
+            qty = f"{row['amount']:,.0f}"
+        else:
+            qty = f"{row['amount']:g}"
+        d.text((PAD, y), f"{row['name']} — {qty} units", font=font(True, 28), fill=WHITE)
+        d.text((W - PAD, y + 2), f"{pl:+,.0f} PKR ({row['pct']:+.2f}%)",
+               font=font(True, 27), fill=col, anchor="ra")
+        d.text((PAD, y + 44),
+               f"Buy {row['avg_buy']:,.2f}  →  Live {row['live']:,.2f} PKR",
+               font=font(False, 23), fill=GRAY)
+        scale = bar_w / max(row["cost"], row["value"])
+        d.rounded_rectangle([PAD, y + 84, PAD + row["cost"] * scale, y + 102], 6, fill=BARBASE)
+        d.rounded_rectangle([PAD, y + 110, PAD + row["value"] * scale, y + 128], 6, fill=col)
+        d.text((PAD + bar_w + 24, y + 80), f"Invested {row['cost']:,.0f}",
+               font=font(False, 21), fill=GRAY)
+        d.text((PAD + bar_w + 24, y + 106), f"Now {row['value']:,.0f}",
+               font=font(True, 21), fill=col)
+        y += 168
+
+    total_pl = total_value - total_cost
+    total_pct = (total_pl / total_cost * 100) if total_cost else 0.0
+    d.line([(PAD, y), (W - PAD, y)], fill=FAINT, width=1)
+    y += 22
+    d.text((PAD, y),
+           f"Total invested: {total_cost:,.0f} PKR      Current value: {total_value:,.0f} PKR",
+           font=font(False, 24), fill=GRAY)
+    label = "Total Profit" if total_pl >= 0 else "Total Loss"
+    d.text((PAD, y + 46), f"{label}: {total_pl:+,.0f} PKR ({total_pct:+.2f}%)",
+           font=font(True, 33), fill=GREEN if total_pl >= 0 else RED)
+    d.text((PAD, H - 44), "Live rates by RateWatch AI", font=font(False, 19), fill=FAINT)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    buf.seek(0)
+    buf.name = "portfolio.png"
+    return buf
+
+
 @bot.message_handler(commands=["portfolio"])
 def cmd_portfolio(message):
     remember_user(message)
@@ -789,6 +871,7 @@ def cmd_portfolio(message):
         bot.reply_to(message, "Live rates could not be fetched. Please try again.")
         return
     lines = ["Your portfolio:"]
+    rows = []
     total_cost = 0.0
     total_value = 0.0
     for currency in CURRENCIES:
@@ -802,6 +885,17 @@ def cmd_portfolio(message):
         total_value += value
         pl = value - cost
         pct = (pl / cost * 100) if cost else 0.0
+        rows.append(
+            {
+                "name": CURRENCY_NAMES[currency],
+                "amount": amount,
+                "avg_buy": cost / amount,
+                "live": rates[currency],
+                "cost": cost,
+                "value": value,
+                "pct": pct,
+            }
+        )
         lines.append(
             f"{currency}: {amount:g} units, avg buy {cost / amount:.2f} PKR, "
             f"now {rates[currency]:.2f} PKR\n"
@@ -810,6 +904,16 @@ def cmd_portfolio(message):
     total_pl = total_value - total_cost
     total_pct = (total_pl / total_cost * 100) if total_cost else 0.0
     lines.append(f"Total P/L: {total_pl:+,.2f} PKR ({total_pct:+.1f}%)")
+    try:
+        display_name = message.from_user.first_name or "User"
+        card = build_portfolio_card(display_name, rows, total_cost, total_value)
+        bot.send_photo(
+            message.chat.id,
+            card,
+            caption=f"Your portfolio — Total P/L: {total_pl:+,.0f} PKR ({total_pct:+.1f}%)",
+        )
+    except Exception:
+        pass
     bot.reply_to(message, "\n".join(lines))
 
 
