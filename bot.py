@@ -10,6 +10,7 @@ import re
 import threading
 import time
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta, timezone
 
 import requests
 import telebot
@@ -48,6 +49,8 @@ NEWS_SEEN_FILE = "news_seen.json"
 CHECK_SECONDS = 60
 NEWS_CHECK_SECONDS = 3600
 JUMP_THRESHOLD_PERCENT = 0.5
+BRIEFING_FILE = "briefing.json"
+BRIEFING_HOURS = (8, 12, 16, 20, 0)
 NEWS_QUERIES = [
     "USD to PKR exchange rate",
     "petrol price Pakistan",
@@ -120,10 +123,21 @@ def get_rates():
     }
 
 
-def format_rates(rates):
-    lines = ["Live rates (against PKR):"]
-    for currency, value in rates.items():
-        lines.append(f"1 {CURRENCY_NAMES[currency]} = {value:.2f} PKR")
+def format_rate_block(code, rates):
+    """One currency's value in PKR, plus the same unit converted into
+    each of the other tracked currencies."""
+    lines = [f"1 {CURRENCY_NAMES[code]} = {rates[code]:.2f} PKR"]
+    for other in CURRENCIES:
+        if other != code:
+            lines.append(f"≈ {fmt_cross(rates[code] / rates[other])} {other}")
+    return lines
+
+
+def format_rates_full(rates):
+    """Every tracked currency, each one shown in all the others."""
+    lines = ["Live rates - every currency in PKR, USD, SAR, AED and KWD:"]
+    for code in CURRENCIES:
+        lines += format_rate_block(code, rates)
     return "\n".join(lines)
 
 
@@ -144,6 +158,23 @@ def format_metal_block(name, price_pkr, rates):
     for code in CURRENCIES:
         lines.append(f"≈ {fmt_cross(price_pkr / rates[code])} {code} per tola")
     return lines
+
+
+def pkt_now():
+    """Current time in Pakistan. The server clock runs on UTC, and
+    Pakistan stays on UTC+5 all year (no daylight saving), so a fixed
+    offset always gives the exact Pakistan time."""
+    return datetime.now(timezone.utc) + timedelta(hours=5)
+
+
+def briefing_due(now, sent):
+    """Return the slot key (e.g. '2026-12-08-08') if a scheduled
+    briefing is due at this Pakistan time and has not been sent yet,
+    otherwise None."""
+    if now.hour not in BRIEFING_HOURS:
+        return None
+    key = f"{now:%Y-%m-%d}-{now.hour:02d}"
+    return None if key in sent else key
 
 
 def get_metal_prices():
@@ -173,6 +204,52 @@ def get_petrol_prices():
     if diesel:
         prices["DIESEL"] = float(diesel.group(1).replace(",", ""))
     return prices
+
+
+def build_briefing():
+    """The full rate status in one message: every asset the bot tracks.
+    A section whose data cannot be fetched is simply left out; returns
+    None only if nothing could be fetched at all."""
+    lines = [
+        "RateWatch AI - Rate Briefing",
+        pkt_now().strftime("%A, %d %B %Y - %I:%M %p (PKT)"),
+        "",
+    ]
+    sections = 0
+    rates = None
+    try:
+        rates = get_rates()
+        lines.append(format_rates_full(rates))
+        sections += 1
+    except Exception:
+        pass
+    try:
+        prices = get_metal_prices()
+        lines.append("")
+        if rates:
+            lines += format_metal_block("Gold", prices["GOLD"], rates)
+            lines += format_metal_block("Silver", prices["SILVER"], rates)
+        else:
+            lines.append(f"Gold: {prices['GOLD']:,.0f} PKR per tola")
+            lines.append(f"Silver: {prices['SILVER']:,.0f} PKR per tola")
+        sections += 1
+    except Exception:
+        pass
+    try:
+        fuel = get_petrol_prices()
+        if fuel:
+            lines.append("")
+            lines.append("Fuel prices (OGRA notified):")
+            if "PETROL" in fuel:
+                lines.append(f"Petrol: {fuel['PETROL']:.2f} PKR per litre")
+            if "DIESEL" in fuel:
+                lines.append(f"Diesel (HSD): {fuel['DIESEL']:.2f} PKR per litre")
+            sections += 1
+    except Exception:
+        pass
+    if not sections:
+        return None
+    return "\n".join(lines)
 
 
 def ask_gemini(question):
@@ -459,7 +536,7 @@ def cmd_start(message):
 def cmd_rates(message):
     remember_user(message)
     try:
-        bot.reply_to(message, format_rates(get_rates()))
+        bot.reply_to(message, format_rates_full(get_rates()))
     except Exception:
         bot.reply_to(message, "Rates could not be fetched right now. Please try again.")
 
@@ -477,11 +554,7 @@ def cmd_rate(message):
         bot.reply_to(message, "Rates could not be fetched right now. Please try again.")
         return
     if currency in rates:
-        lines = [f"1 {CURRENCY_NAMES[currency]} = {rates[currency]:.2f} PKR"]
-        for code in CURRENCIES:
-            if code != currency:
-                lines.append(f"≈ {fmt_cross(rates[currency] / rates[code])} {code}")
-        bot.reply_to(message, "\n".join(lines))
+        bot.reply_to(message, "\n".join(format_rate_block(currency, rates)))
     else:
         bot.reply_to(message, "Supported currencies: USD, SAR, AED, KWD")
 
@@ -542,6 +615,16 @@ def cmd_petrol(message):
     if "DIESEL" in prices:
         lines.append(f"Diesel (HSD): {prices['DIESEL']:.2f} PKR per litre")
     bot.reply_to(message, "\n".join(lines))
+
+
+@bot.message_handler(commands=["briefing"])
+def cmd_briefing(message):
+    remember_user(message)
+    text = build_briefing()
+    if text:
+        bot.reply_to(message, text)
+    else:
+        bot.reply_to(message, "Rates could not be fetched right now. Please try again.")
 
 
 @bot.message_handler(commands=["target"])
@@ -915,6 +998,29 @@ def news_checker():
         time.sleep(NEWS_CHECK_SECONDS)
 
 
+def briefing_checker():
+    """Send the full rate briefing to every user at the scheduled
+    Pakistan times (BRIEFING_HOURS). Sent slots are remembered in a
+    file, so a restart never sends the same briefing twice."""
+    sent = load_json(BRIEFING_FILE, [])
+    while True:
+        try:
+            key = briefing_due(pkt_now(), sent)
+            if key:
+                text = build_briefing()
+                if text:
+                    for chat_id in list(users):
+                        try:
+                            bot.send_message(int(chat_id), text)
+                        except Exception:
+                            pass
+                    sent.append(key)
+                    save_json(BRIEFING_FILE, sent[-10:])
+        except Exception:
+            pass
+        time.sleep(30)
+
+
 def register_command_menu():
     """Register the command list with Telegram, so the menu of commands
     pops up whenever a user types / in the message field."""
@@ -928,6 +1034,9 @@ def register_command_menu():
                 telebot.types.BotCommand("silver", "Silver price per tola"),
                 telebot.types.BotCommand("metals", "Gold and silver together"),
                 telebot.types.BotCommand("petrol", "Petrol and diesel prices"),
+                telebot.types.BotCommand(
+                    "briefing", "Full rate briefing - all rates in one list"
+                ),
                 telebot.types.BotCommand(
                     "target", "Set a rate alert: /target USD 285"
                 ),
@@ -960,5 +1069,6 @@ if __name__ == "__main__":
     register_command_menu()
     threading.Thread(target=checker, daemon=True).start()
     threading.Thread(target=news_checker, daemon=True).start()
+    threading.Thread(target=briefing_checker, daemon=True).start()
     print("RateWatch AI is running. Press Ctrl+C to stop.")
     bot.infinity_polling()
