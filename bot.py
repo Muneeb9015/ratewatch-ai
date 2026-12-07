@@ -104,11 +104,20 @@ portfolio = load_portfolio()
 users = set(load_json(USERS_FILE, []))
 
 
+user_names = {}
+
+
 def remember_user(message):
     chat_id = str(message.chat.id)
     if chat_id not in users:
         users.add(chat_id)
         save_json(USERS_FILE, list(users))
+    try:
+        name = message.from_user.first_name
+        if name:
+            user_names[chat_id] = name
+    except Exception:
+        pass
 
 
 def get_rates():
@@ -514,6 +523,7 @@ def cmd_start(message):
         "I watch currency rates for you and alert you myself when your "
         "target is hit - you do not need to keep asking.\n"
         "I also send you important rate news myself when it breaks.\n"
+        "Five times a day I also send you a full briefing of every rate.\n"
         "You can ask me questions in plain words, for example: "
         "Should I buy dollars now?\n\n"
         "Commands:\n"
@@ -521,7 +531,9 @@ def cmd_start(message):
         "/rate USD - rate of one currency\n"
         "/gold - gold price per tola\n"
         "/silver - silver price per tola\n"
+        "/metals - gold and silver prices per tola\n"
         "/petrol - petrol and diesel prices per litre\n"
+        "/briefing - the full rate briefing, all rates in one list\n"
         "/target USD 285 - set an alert target\n"
         "/mytargets - see your targets\n"
         "/cleartarget USD - remove a target\n"
@@ -529,7 +541,8 @@ def cmd_start(message):
         "/sell USD 50 - sell at the live rate\n"
         "/portfolio - your holdings with profit/loss\n"
         "/news - latest rate news\n"
-        "/ask <question> - ask the AI analyst",
+        "/ask <question> - ask the AI analyst\n"
+        "/cancel - stop the current guided step",
     )
 
 
@@ -546,18 +559,18 @@ def cmd_rates(message):
 def cmd_rate(message):
     parts = message.text.split()
     if len(parts) < 2:
-        bot.reply_to(message, "Usage: /rate USD")
+        start_flow(message, "rate")
         return
     currency = parts[1].upper()
+    if currency not in CURRENCIES:
+        bot.reply_to(message, "Supported currencies: USD, SAR, AED, KWD")
+        return
     try:
         rates = get_rates()
     except Exception:
         bot.reply_to(message, "Rates could not be fetched right now. Please try again.")
         return
-    if currency in rates:
-        bot.reply_to(message, "\n".join(format_rate_block(currency, rates)))
-    else:
-        bot.reply_to(message, "Supported currencies: USD, SAR, AED, KWD")
+    bot.reply_to(message, "\n".join(format_rate_block(currency, rates)))
 
 
 @bot.message_handler(commands=["gold"])
@@ -632,27 +645,22 @@ def cmd_briefing(message):
 def cmd_target(message):
     remember_user(message)
     parts = message.text.split()
-    if len(parts) < 3:
-        bot.reply_to(message, "Usage: /target USD 285")
-        return
-    currency = parts[1].upper()
-    if currency not in CURRENCIES:
+    if len(parts) >= 2 and parts[1].upper() not in CURRENCIES:
         bot.reply_to(message, "Supported currencies: USD, SAR, AED, KWD")
         return
+    if len(parts) < 3:
+        preset = {}
+        if len(parts) >= 2:
+            preset["currency"] = parts[1].upper()
+        start_flow(message, "target", preset)
+        return
+    currency = parts[1].upper()
     try:
         value = float(parts[2])
     except ValueError:
         bot.reply_to(message, "Target must be a number. Example: /target USD 285")
         return
-    chat_id = str(message.chat.id)
-    targets.setdefault(chat_id, {})[currency] = value
-    save_targets(targets)
-    bot.reply_to(
-        message,
-        f"Target set: 1 {currency} = {value:.2f} PKR.\n"
-        "I will check the rate every minute and send you an alert myself "
-        "when it reaches your target.",
-    )
+    bot.reply_to(message, do_set_target(str(message.chat.id), currency, value))
 
 
 @bot.message_handler(commands=["mytargets"])
@@ -672,83 +680,55 @@ def cmd_mytargets(message):
 def cmd_cleartarget(message):
     parts = message.text.split()
     if len(parts) < 2:
-        bot.reply_to(message, "Usage: /cleartarget USD")
-        return
-    currency = parts[1].upper()
-    chat_id = str(message.chat.id)
-    if currency in targets.get(chat_id, {}):
-        del targets[chat_id][currency]
-        save_targets(targets)
-        bot.reply_to(message, f"Target for {currency} removed.")
-    else:
-        bot.reply_to(message, f"No target set for {currency}.")
-
-
-@bot.message_handler(commands=["buy"])
-def cmd_buy(message):
-    remember_user(message)
-    parts = message.text.split()
-    if len(parts) < 4:
-        bot.reply_to(
-            message,
-            "Usage: /buy USD 100 280\n(amount you bought, then the price per unit in PKR)",
-        )
+        start_flow(message, "cleartarget")
         return
     currency = parts[1].upper()
     if currency not in CURRENCIES:
         bot.reply_to(message, "Supported currencies: USD, SAR, AED, KWD")
         return
-    try:
-        amount = float(parts[2])
-        price = float(parts[3])
-    except ValueError:
-        bot.reply_to(message, "Amount and price must be numbers. Example: /buy USD 100 280")
-        return
-    if amount <= 0 or price <= 0:
-        bot.reply_to(message, "Amount and price must be positive.")
-        return
-    chat_id = str(message.chat.id)
+    bot.reply_to(message, do_cleartarget(str(message.chat.id), currency))
+
+
+# ---------------------------------------------------------------------------
+# Guided flows: Telegram sends a bare command the moment it is tapped in
+# the command menu, before the user can type its values. So when a command
+# that needs values arrives incomplete, the bot asks for them step by step
+# (currency buttons first, then plain numbers) instead of only printing a
+# usage line. A flow lives in memory only; a restart simply cancels it.
+# ---------------------------------------------------------------------------
+
+flows = {}
+
+FLOW_CURRENCY_QUESTION = {
+    "buy": "Which currency did you buy? Tap one:",
+    "sell": "Which currency do you want to sell? Tap one:",
+    "target": "For which currency do you want to set a target? Tap one:",
+    "rate": "Which currency do you want the rate for? Tap one:",
+    "cleartarget": "Remove the target for which currency? Tap one:",
+}
+
+
+def do_buy(chat_id, currency, amount, price):
     portfolio.setdefault(chat_id, []).append(
         {"currency": currency, "amount": amount, "buy_price": price}
     )
     save_portfolio(portfolio)
-    bot.reply_to(
-        message,
+    return (
         f"Purchase recorded: {amount:g} {currency} at {price:.2f} PKR each "
         f"(total {amount * price:,.2f} PKR).\n"
-        "I will keep an eye on its profit and loss for you.",
+        "I will keep an eye on its profit and loss for you."
     )
 
 
-@bot.message_handler(commands=["sell"])
-def cmd_sell(message):
-    parts = message.text.split()
-    if len(parts) < 3:
-        bot.reply_to(message, "Usage: /sell USD 50")
-        return
-    currency = parts[1].upper()
-    if currency not in CURRENCIES:
-        bot.reply_to(message, "Supported currencies: USD, SAR, AED, KWD")
-        return
-    try:
-        amount = float(parts[2])
-    except ValueError:
-        bot.reply_to(message, "Amount must be a number. Example: /sell USD 50")
-        return
-    if amount <= 0:
-        bot.reply_to(message, "Amount must be positive.")
-        return
-    chat_id = str(message.chat.id)
+def do_sell(chat_id, currency, amount):
     lots = portfolio.get(chat_id, [])
     held = sum(lot["amount"] for lot in lots if lot["currency"] == currency)
     if held < amount:
-        bot.reply_to(message, f"You hold only {held:g} {currency}.")
-        return
+        return f"You hold only {held:g} {currency}."
     try:
         current = get_rates()[currency]
     except Exception:
-        bot.reply_to(message, "The live rate could not be fetched. Please try again.")
-        return
+        return "The live rate could not be fetched. Please try again."
     remaining = amount
     realized = 0.0
     new_lots = []
@@ -769,11 +749,248 @@ def cmd_sell(message):
             )
     portfolio[chat_id] = new_lots
     save_portfolio(portfolio)
-    bot.reply_to(
-        message,
+    return (
         f"Sold {amount:g} {currency} at the live rate {current:.2f} PKR.\n"
-        f"Realized profit/loss: {realized:+,.2f} PKR",
+        f"Realized profit/loss: {realized:+,.2f} PKR"
     )
+
+
+def do_set_target(chat_id, currency, value):
+    targets.setdefault(chat_id, {})[currency] = value
+    save_targets(targets)
+    return (
+        f"Target set: 1 {currency} = {value:.2f} PKR.\n"
+        "I will check the rate every minute and send you an alert myself "
+        "when it reaches your target."
+    )
+
+
+def do_cleartarget(chat_id, currency):
+    if currency in targets.get(chat_id, {}):
+        del targets[chat_id][currency]
+        save_targets(targets)
+        return f"Target for {currency} removed."
+    return f"No target set for {currency}."
+
+
+def currency_keyboard(flow_name):
+    markup = telebot.types.InlineKeyboardMarkup()
+    markup.row(
+        *[
+            telebot.types.InlineKeyboardButton(
+                code, callback_data=f"flow:{flow_name}:{code}"
+            )
+            for code in CURRENCIES
+        ]
+    )
+    return markup
+
+
+def start_flow(message, flow_name, preset=None):
+    """Begin (or restart) a guided flow. Values already given in the
+    command are kept; the bot asks only for what is still missing."""
+    chat_id = str(message.chat.id)
+    state = {"flow": flow_name}
+    if preset:
+        state.update(preset)
+    flows[chat_id] = state
+    if "currency" not in state:
+        bot.send_message(
+            message.chat.id,
+            FLOW_CURRENCY_QUESTION[flow_name] + "\nSend /cancel to stop.",
+            reply_markup=currency_keyboard(flow_name),
+        )
+    else:
+        advance_flow(message.chat.id, state)
+
+
+def advance_flow(chat_id, state):
+    """Ask the next missing question, or finish the flow."""
+    flow = state["flow"]
+    currency = state.get("currency")
+    if flow == "rate":
+        flows.pop(str(chat_id), None)
+        try:
+            rates = get_rates()
+            bot.send_message(chat_id, "\n".join(format_rate_block(currency, rates)))
+        except Exception:
+            bot.send_message(
+                chat_id, "Rates could not be fetched right now. Please try again."
+            )
+        return
+    if flow == "cleartarget":
+        flows.pop(str(chat_id), None)
+        bot.send_message(chat_id, do_cleartarget(str(chat_id), currency))
+        return
+    if flow in ("buy", "sell") and "amount" not in state:
+        verb = "buy" if flow == "buy" else "sell"
+        bot.send_message(
+            chat_id,
+            f"How much {currency} do you want to {verb}? "
+            "Send just the number, or /cancel to stop.",
+        )
+        return
+    if flow == "buy" and "price" not in state:
+        bot.send_message(
+            chat_id,
+            f"At what price per unit (PKR) did you buy the {currency}? "
+            "Send just the number, or /cancel to stop.",
+        )
+        return
+    if flow == "target" and "value" not in state:
+        bot.send_message(
+            chat_id,
+            f"What target rate (PKR) should I watch for {currency}? "
+            "Send just the number, or /cancel to stop.",
+        )
+        return
+    finish_flow(chat_id, state)
+
+
+def finish_flow(chat_id, state):
+    flows.pop(str(chat_id), None)
+    flow = state["flow"]
+    if flow == "buy":
+        text = do_buy(str(chat_id), state["currency"], state["amount"], state["price"])
+    elif flow == "sell":
+        text = do_sell(str(chat_id), state["currency"], state["amount"])
+    else:  # target
+        text = do_set_target(str(chat_id), state["currency"], state["value"])
+    bot.send_message(chat_id, text)
+    if flow in ("buy", "sell"):
+        # Show the updated portfolio right away, card included.
+        try:
+            show_portfolio(chat_id)
+        except Exception:
+            pass
+
+
+@bot.callback_query_handler(
+    func=lambda call: bool(call.data) and call.data.startswith("flow:")
+)
+def handle_flow_button(call):
+    parts = call.data.split(":")
+    if len(parts) != 3:
+        return
+    _, flow_name, code = parts
+    bot.answer_callback_query(call.id)
+    try:
+        name = call.from_user.first_name
+        if name:
+            user_names[str(call.message.chat.id)] = name
+    except Exception:
+        pass
+    if flow_name == "start" and code in ("buy", "sell"):
+        start_flow(call.message, code)
+        return
+    chat_id = str(call.message.chat.id)
+    state = flows.get(chat_id)
+    if not state or state.get("flow") != flow_name or code not in CURRENCIES:
+        return  # a button from an old, already finished flow
+    state["currency"] = code
+    advance_flow(call.message.chat.id, state)
+
+
+def consume_flow_text(message):
+    """If a guided flow is waiting for a number from this chat, take the
+    message as that number. Returns True when the message was consumed."""
+    chat_id = str(message.chat.id)
+    state = flows.get(chat_id)
+    if not state:
+        return False
+    flow = state["flow"]
+    if flow in ("buy", "sell") and "amount" not in state:
+        field = "amount"
+    elif flow == "buy" and "price" not in state:
+        field = "price"
+    elif flow == "target" and "value" not in state:
+        field = "value"
+    else:
+        return False
+    try:
+        number = float(message.text.replace(",", "").strip())
+        if number <= 0:
+            raise ValueError
+    except (ValueError, AttributeError):
+        bot.reply_to(
+            message,
+            "That is not a valid number. Send just the number, or /cancel to stop.",
+        )
+        return True
+    state[field] = number
+    advance_flow(message.chat.id, state)
+    return True
+
+
+@bot.message_handler(commands=["cancel"])
+def cmd_cancel(message):
+    chat_id = str(message.chat.id)
+    if flows.pop(chat_id, None):
+        bot.reply_to(message, "Cancelled. Nothing was recorded.")
+    else:
+        bot.reply_to(message, "Nothing to cancel right now.")
+
+
+@bot.message_handler(commands=["buy"])
+def cmd_buy(message):
+    remember_user(message)
+    parts = message.text.split()
+    if len(parts) >= 2 and parts[1].upper() not in CURRENCIES:
+        bot.reply_to(message, "Supported currencies: USD, SAR, AED, KWD")
+        return
+    if len(parts) < 4:
+        preset = {}
+        if len(parts) >= 2:
+            preset["currency"] = parts[1].upper()
+        if len(parts) >= 3:
+            try:
+                amount = float(parts[2])
+                if amount <= 0:
+                    raise ValueError
+                preset["amount"] = amount
+            except ValueError:
+                bot.reply_to(
+                    message,
+                    "Amount and price must be numbers. Example: /buy USD 100 280",
+                )
+                return
+        start_flow(message, "buy", preset)
+        return
+    currency = parts[1].upper()
+    try:
+        amount = float(parts[2])
+        price = float(parts[3])
+    except ValueError:
+        bot.reply_to(message, "Amount and price must be numbers. Example: /buy USD 100 280")
+        return
+    if amount <= 0 or price <= 0:
+        bot.reply_to(message, "Amount and price must be positive.")
+        return
+    bot.reply_to(message, do_buy(str(message.chat.id), currency, amount, price))
+
+
+@bot.message_handler(commands=["sell"])
+def cmd_sell(message):
+    parts = message.text.split()
+    if len(parts) >= 2 and parts[1].upper() not in CURRENCIES:
+        bot.reply_to(message, "Supported currencies: USD, SAR, AED, KWD")
+        return
+    if len(parts) < 3:
+        preset = {}
+        if len(parts) >= 2:
+            preset["currency"] = parts[1].upper()
+        start_flow(message, "sell", preset)
+        return
+    currency = parts[1].upper()
+    try:
+        amount = float(parts[2])
+    except ValueError:
+        bot.reply_to(message, "Amount must be a number. Example: /sell USD 50")
+        return
+    if amount <= 0:
+        bot.reply_to(message, "Amount must be positive.")
+        return
+    bot.reply_to(message, do_sell(str(message.chat.id), currency, amount))
 
 
 CARD_FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
@@ -857,19 +1074,29 @@ def build_portfolio_card(display_name, rows, total_cost, total_value):
     return buf
 
 
-@bot.message_handler(commands=["portfolio"])
-def cmd_portfolio(message):
-    remember_user(message)
-    chat_id = str(message.chat.id)
+def portfolio_buttons():
+    markup = telebot.types.InlineKeyboardMarkup()
+    markup.row(
+        telebot.types.InlineKeyboardButton(
+            "Record a buy", callback_data="flow:start:buy"
+        ),
+        telebot.types.InlineKeyboardButton(
+            "Record a sell", callback_data="flow:start:sell"
+        ),
+    )
+    return markup
+
+
+def show_portfolio(chat_id):
+    """Send the portfolio card image and the text summary, with buttons
+    to record a buy or a sell. Used by /portfolio itself, and right after
+    a guided buy or sell finishes."""
+    chat_id = str(chat_id)
     lots = portfolio.get(chat_id, [])
     if not lots:
-        bot.reply_to(message, "Your portfolio is empty. Example: /buy USD 100 280")
+        bot.send_message(chat_id, "Your portfolio is now empty.")
         return
-    try:
-        rates = get_rates()
-    except Exception:
-        bot.reply_to(message, "Live rates could not be fetched. Please try again.")
-        return
+    rates = get_rates()
     lines = ["Your portfolio:"]
     rows = []
     total_cost = 0.0
@@ -905,16 +1132,37 @@ def cmd_portfolio(message):
     total_pct = (total_pl / total_cost * 100) if total_cost else 0.0
     lines.append(f"Total P/L: {total_pl:+,.2f} PKR ({total_pct:+.1f}%)")
     try:
-        display_name = message.from_user.first_name or "User"
-        card = build_portfolio_card(display_name, rows, total_cost, total_value)
+        card = build_portfolio_card(
+            user_names.get(chat_id, "User"), rows, total_cost, total_value
+        )
         bot.send_photo(
-            message.chat.id,
+            chat_id,
             card,
             caption=f"Your portfolio — Total P/L: {total_pl:+,.0f} PKR ({total_pct:+.1f}%)",
         )
     except Exception:
         pass
-    bot.reply_to(message, "\n".join(lines))
+    bot.send_message(chat_id, "\n".join(lines), reply_markup=portfolio_buttons())
+
+
+@bot.message_handler(commands=["portfolio"])
+def cmd_portfolio(message):
+    remember_user(message)
+    chat_id = str(message.chat.id)
+    lots = portfolio.get(chat_id, [])
+    if not lots:
+        bot.reply_to(
+            message,
+            "Your portfolio is empty. Record a purchase and I will track "
+            "its profit and loss for you - tap a button below, or type "
+            "the full command, for example /buy USD 100 280.",
+            reply_markup=portfolio_buttons(),
+        )
+        return
+    try:
+        show_portfolio(message.chat.id)
+    except Exception:
+        bot.reply_to(message, "Live rates could not be fetched. Please try again.")
 
 
 @bot.message_handler(commands=["news"])
@@ -952,6 +1200,8 @@ def cmd_ask(message):
 @bot.message_handler(func=lambda m: bool(m.text) and not m.text.startswith("/"))
 def handle_text(message):
     remember_user(message)
+    if consume_flow_text(message):
+        return
     ai_answer(message, message.text)
 
 
@@ -1162,6 +1412,9 @@ def register_command_menu():
                 ),
                 telebot.types.BotCommand(
                     "ask", "Ask the AI analyst: /ask <question>"
+                ),
+                telebot.types.BotCommand(
+                    "cancel", "Cancel the current guided step"
                 ),
             ]
         )
