@@ -127,6 +127,25 @@ def format_rates(rates):
     return "\n".join(lines)
 
 
+def fmt_cross(value):
+    """Format a converted amount: 4 decimals for values below 1
+    (e.g. 1 USD expressed in KWD), otherwise 2 decimals with
+    thousands separators."""
+    if value < 1:
+        return f"{value:.4f}"
+    return f"{value:,.2f}"
+
+
+def format_metal_block(name, price_pkr, rates):
+    """One metal's per-tola price in PKR, plus the same price converted
+    into USD, SAR, AED and KWD at the live rates. The rates dict maps
+    each currency code to PKR per one unit of it."""
+    lines = [f"{name}: {price_pkr:,.0f} PKR per tola"]
+    for code in CURRENCIES:
+        lines.append(f"≈ {fmt_cross(price_pkr / rates[code])} {code} per tola")
+    return lines
+
+
 def get_metal_prices():
     """Gold and silver in PKR per tola, converted from the international
     spot price (USD per troy ounce) at the live USD/PKR rate."""
@@ -458,9 +477,11 @@ def cmd_rate(message):
         bot.reply_to(message, "Rates could not be fetched right now. Please try again.")
         return
     if currency in rates:
-        bot.reply_to(
-            message, f"1 {CURRENCY_NAMES[currency]} = {rates[currency]:.2f} PKR"
-        )
+        lines = [f"1 {CURRENCY_NAMES[currency]} = {rates[currency]:.2f} PKR"]
+        for code in CURRENCIES:
+            if code != currency:
+                lines.append(f"≈ {fmt_cross(rates[currency] / rates[code])} {code}")
+        bot.reply_to(message, "\n".join(lines))
     else:
         bot.reply_to(message, "Supported currencies: USD, SAR, AED, KWD")
 
@@ -469,12 +490,11 @@ def cmd_rate(message):
 def cmd_gold(message):
     remember_user(message)
     try:
+        rates = get_rates()
         prices = get_metal_prices()
-        bot.reply_to(
-            message,
-            f"Gold: {prices['GOLD']:,.0f} PKR per tola\n"
-            "(international spot rate converted at the live dollar rate)",
-        )
+        lines = format_metal_block("Gold", prices["GOLD"], rates)
+        lines.append("(international spot rate converted at the live dollar rate)")
+        bot.reply_to(message, "\n".join(lines))
     except Exception:
         bot.reply_to(message, "Gold price could not be fetched right now. Please try again.")
 
@@ -483,12 +503,11 @@ def cmd_gold(message):
 def cmd_silver(message):
     remember_user(message)
     try:
+        rates = get_rates()
         prices = get_metal_prices()
-        bot.reply_to(
-            message,
-            f"Silver: {prices['SILVER']:,.0f} PKR per tola\n"
-            "(international spot rate converted at the live dollar rate)",
-        )
+        lines = format_metal_block("Silver", prices["SILVER"], rates)
+        lines.append("(international spot rate converted at the live dollar rate)")
+        bot.reply_to(message, "\n".join(lines))
     except Exception:
         bot.reply_to(message, "Silver price could not be fetched right now. Please try again.")
 
@@ -497,13 +516,12 @@ def cmd_silver(message):
 def cmd_metals(message):
     remember_user(message)
     try:
+        rates = get_rates()
         prices = get_metal_prices()
-        bot.reply_to(
-            message,
-            f"Gold: {prices['GOLD']:,.0f} PKR per tola\n"
-            f"Silver: {prices['SILVER']:,.0f} PKR per tola\n"
-            "(international spot rates converted at the live dollar rate)",
-        )
+        lines = format_metal_block("Gold", prices["GOLD"], rates)
+        lines += format_metal_block("Silver", prices["SILVER"], rates)
+        lines.append("(international spot rates converted at the live dollar rate)")
+        bot.reply_to(message, "\n".join(lines))
     except Exception:
         bot.reply_to(message, "Metal prices could not be fetched right now. Please try again.")
 
