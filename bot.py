@@ -46,7 +46,8 @@ PORTFOLIO_FILE = "portfolio.json"
 USERS_FILE = "users.json"
 NEWS_SEEN_FILE = "news_seen.json"
 CHECK_SECONDS = 60
-NEWS_CHECK_SECONDS = 1800
+NEWS_CHECK_SECONDS = 3600
+JUMP_THRESHOLD_PERCENT = 0.5
 NEWS_QUERIES = [
     "USD to PKR exchange rate",
     "petrol price Pakistan",
@@ -287,18 +288,124 @@ def news_live_line(title):
     return None
 
 
-def format_news_update(item):
+_UNSET = object()
+
+
+def format_news_update(item, key_point=_UNSET, live_line=_UNSET):
     """Proactive news message: headline, the key point (change and new
-    total), our live figure for the same topic, then the link."""
+    total), our live figure for the same topic, then the link. Callers that
+    already computed the key point and live line pass them in, so Gemini is
+    only called once per headline."""
     lines = ["Rate News Update", item["title"]]
-    key_point = news_key_point(item["title"])
+    if key_point is _UNSET:
+        key_point = news_key_point(item["title"])
     if key_point:
         lines.append(f"Key point: {key_point}")
-    live_line = news_live_line(item["title"])
+    if live_line is _UNSET:
+        live_line = news_live_line(item["title"])
     if live_line:
         lines.append(live_line)
     lines.append(item["link"])
     return "\n".join(lines)
+
+
+NEWS_UA = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+    )
+}
+
+
+def fetch_news_image(item):
+    """The news story's own photo. Google News links are wrapped, so the
+    link is first decoded to the publisher's article (the same batchexecute
+    call the Google News page itself makes), then the article's og:image
+    is downloaded. Returns the image bytes, or None when any step fails -
+    the caller then sends the detail message on its own."""
+    try:
+        link = item["link"]
+        article_id = link.split("/articles/")[1].split("?")[0]
+        session = requests.Session()
+        session.headers.update(NEWS_UA)
+        page = session.get(link, timeout=25)
+        sg = re.search(r'data-n-a-sg="([^"]+)"', page.text)
+        ts = re.search(r'data-n-a-ts="([^"]+)"', page.text)
+        if not sg or not ts:
+            return None
+        inner = [
+            "garturlreq",
+            [
+                [
+                    "en-US",
+                    "US",
+                    ["FINANCE_TOP_INDICES", "WEB_TEST_1_0_0"],
+                    None,
+                    None,
+                    1,
+                    1,
+                    "US:en",
+                    None,
+                    180,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    0,
+                    None,
+                    None,
+                    [1608992183, 723341000],
+                ],
+                "en-US",
+                "US",
+                1,
+                [2, 3, 4, 8],
+                1,
+                0,
+                "655000234",
+                0,
+                0,
+                None,
+                0,
+            ],
+            article_id,
+            int(ts.group(1)),
+            sg.group(1),
+        ]
+        payload = [[["Fbv4je", json.dumps(inner), None, "generic"]]]
+        resp = session.post(
+            "https://news.google.com/_/DotsSplashUi/data/batchexecute",
+            params={"rpcids": "Fbv4je"},
+            data={"f.req": json.dumps(payload)},
+            timeout=25,
+        )
+        urls = [
+            url.replace("\\/", "/")
+            for url in re.findall(r'https?://[^"\\\s]+', resp.text)
+            if "google" not in url and "gstatic" not in url
+        ]
+        if not urls:
+            return None
+        article = session.get(urls[0], timeout=25)
+        match = re.search(
+            r'property=["\']og:image["\'][^>]*content=["\']([^"\']+)', article.text
+        ) or re.search(
+            r'content=["\']([^"\']+)["\'][^>]*property=["\']og:image["\']',
+            article.text,
+        )
+        if not match:
+            return None
+        image = session.get(match.group(1), timeout=25)
+        if (
+            image.status_code == 200
+            and "image" in image.headers.get("Content-Type", "")
+            and len(image.content) > 8000
+        ):
+            return image.content
+    except Exception:
+        return None
+    return None
 
 
 @bot.message_handler(commands=["start"])
@@ -612,10 +719,19 @@ def cmd_news(message):
     if not items:
         bot.reply_to(message, "News could not be fetched right now. Please try again.")
         return
-    lines = ["Latest rate news:"]
-    for item in items[:5]:
-        lines.append(f"\n{item['title']}\n{item['link']}")
-    bot.reply_to(message, "\n".join(lines)[:4000])
+    top = items[0]
+    key_point = news_key_point(top["title"])
+    live_line = news_live_line(top["title"])
+    detail = format_news_update(top, key_point, live_line)
+    photo = fetch_news_image(top)
+    if photo:
+        bot.send_photo(message.chat.id, photo)
+    bot.send_message(message.chat.id, detail)
+    if len(items) > 1:
+        lines = ["More headlines:"]
+        for item in items[1:5]:
+            lines.append(f"\n{item['title']}\n{item['link']}")
+        bot.send_message(message.chat.id, "\n".join(lines)[:4000])
 
 
 @bot.message_handler(commands=["ask"])
@@ -645,8 +761,63 @@ def portfolio_pl_percent(chat_id, rates):
     return (value - cost) / cost * 100
 
 
+def rate_snapshot():
+    """One combined snapshot of everything the rate-jump watcher tracks:
+    the four currencies, both metals and both fuel prices."""
+    snap = {}
+    try:
+        for currency, value in get_rates().items():
+            snap[currency] = (value, f"1 {currency}", 2)
+    except Exception:
+        pass
+    try:
+        metals = get_metal_prices()
+        snap["GOLD"] = (metals["GOLD"], "Gold per tola", 0)
+        snap["SILVER"] = (metals["SILVER"], "Silver per tola", 0)
+    except Exception:
+        pass
+    try:
+        fuel = get_petrol_prices()
+        if "PETROL" in fuel:
+            snap["PETROL"] = (fuel["PETROL"], "Petrol per litre", 2)
+        if "DIESEL" in fuel:
+            snap["DIESEL"] = (fuel["DIESEL"], "Diesel per litre", 2)
+    except Exception:
+        pass
+    return snap
+
+
+def check_rate_jumps(baseline):
+    """Alert every user when an item has moved at least
+    JUMP_THRESHOLD_PERCENT from its baseline level, then move that item's
+    baseline to the new level, so a continuing trend re-alerts only after
+    another full threshold move. The first snapshot only sets baselines."""
+    snap = rate_snapshot()
+    for name, (value, label, digits) in snap.items():
+        if name not in baseline or baseline[name] <= 0:
+            baseline[name] = value
+            continue
+        base = baseline[name]
+        pct = (value - base) / base * 100
+        if abs(pct) >= JUMP_THRESHOLD_PERCENT:
+            direction = "jumped up" if pct > 0 else "dropped"
+            text = (
+                "Rate Jump Alert!\n"
+                f"{label}: {base:,.{digits}f} -> {value:,.{digits}f} PKR\n"
+                f"It has {direction} by {value - base:+,.{digits}f} ({pct:+.2f}%)."
+            )
+            for chat_id in list(users):
+                try:
+                    bot.send_message(int(chat_id), text)
+                except Exception:
+                    pass
+            baseline[name] = value
+    return baseline
+
+
 def checker():
     alerted = {}
+    jump_baseline = {}
     while True:
         try:
             if targets or portfolio:
@@ -688,6 +859,7 @@ def checker():
                         alerted[key] = True
                     elif -5 < pct < 5:
                         alerted[key] = False
+            check_rate_jumps(jump_baseline)
         except Exception:
             pass
         time.sleep(CHECK_SECONDS)
@@ -705,8 +877,16 @@ def news_checker():
             save_json(NEWS_SEEN_FILE, list(seen)[-200:])
             if not first_run:
                 for item in fresh[:3]:
-                    text = format_news_update(item)
+                    key_point = news_key_point(item["title"])
+                    live_line = news_live_line(item["title"])
+                    text = format_news_update(item, key_point, live_line)
+                    photo = fetch_news_image(item)
                     for chat_id in list(users):
+                        try:
+                            if photo:
+                                bot.send_photo(int(chat_id), photo)
+                        except Exception:
+                            pass
                         try:
                             bot.send_message(int(chat_id), text)
                         except Exception:
@@ -717,7 +897,49 @@ def news_checker():
         time.sleep(NEWS_CHECK_SECONDS)
 
 
+def register_command_menu():
+    """Register the command list with Telegram, so the menu of commands
+    pops up whenever a user types / in the message field."""
+    try:
+        bot.set_my_commands(
+            [
+                telebot.types.BotCommand("start", "Welcome and help"),
+                telebot.types.BotCommand("rates", "Live USD, SAR, AED and KWD rates"),
+                telebot.types.BotCommand("rate", "Rate of one currency: /rate USD"),
+                telebot.types.BotCommand("gold", "Gold price per tola"),
+                telebot.types.BotCommand("silver", "Silver price per tola"),
+                telebot.types.BotCommand("metals", "Gold and silver together"),
+                telebot.types.BotCommand("petrol", "Petrol and diesel prices"),
+                telebot.types.BotCommand(
+                    "target", "Set a rate alert: /target USD 285"
+                ),
+                telebot.types.BotCommand("mytargets", "See your targets"),
+                telebot.types.BotCommand(
+                    "cleartarget", "Remove a target: /cleartarget USD"
+                ),
+                telebot.types.BotCommand(
+                    "buy", "Record a purchase: /buy USD 100 280"
+                ),
+                telebot.types.BotCommand(
+                    "sell", "Sell at the live rate: /sell USD 50"
+                ),
+                telebot.types.BotCommand(
+                    "portfolio", "Your holdings with profit and loss"
+                ),
+                telebot.types.BotCommand(
+                    "news", "Latest rate news with the story photo"
+                ),
+                telebot.types.BotCommand(
+                    "ask", "Ask the AI analyst: /ask <question>"
+                ),
+            ]
+        )
+    except Exception:
+        pass
+
+
 if __name__ == "__main__":
+    register_command_menu()
     threading.Thread(target=checker, daemon=True).start()
     threading.Thread(target=news_checker, daemon=True).start()
     print("RateWatch AI is running. Press Ctrl+C to stop.")
